@@ -7,6 +7,7 @@ var utils = require('../../../lib/utils');
 var mergeConfig = require('../../../lib/core/mergeConfig');
 var dispatchRequest = require('../../../lib/core/dispatchRequest');
 var defaults = require('../../../lib/defaults');
+var validator = require('../../../lib/helpers/validator');
 
 describe("Prototype Pollution Protection", function () {
   function clearPollution() {
@@ -23,6 +24,19 @@ describe("Prototype Pollution Protection", function () {
     delete Object.prototype.get;
     delete Object.prototype.set;
     delete Object.prototype.post;
+    delete Object.prototype.formSerializer;
+    delete Object.prototype.env;
+    delete Object.prototype.parseReviver;
+    delete Object.prototype.adapter;
+    delete Object.prototype.data;
+    delete Object.prototype.proxy;
+    delete Object.prototype.baseURL;
+    delete Object.prototype.url;
+    delete Object.prototype.allowAbsoluteUrls;
+    delete Object.prototype.socketPath;
+    delete Object.prototype.beforeRedirect;
+    delete Object.prototype.insecureHTTPParser;
+    delete Object.prototype.timeout;
   }
 
   beforeEach(clearPollution);
@@ -296,6 +310,7 @@ describe("Prototype Pollution Protection", function () {
       var polluted = { request: function () {} };
       Object.prototype.transport = polluted;
       const result = mergeConfig({}, { url: "/a" });
+      assert.strictEqual(result.hasOwnProperty("transport"), false);
       assert.strictEqual(
         Object.prototype.hasOwnProperty.call(result, "transport"),
         false
@@ -353,6 +368,104 @@ describe("Prototype Pollution Protection", function () {
         false
       );
       assert.strictEqual(result.polluted, undefined);
+    });
+
+    // The merge map walks every own key of either config, so a key owned by the
+    // defaults (config1) is visited even when the request config (config2) only
+    // inherits it. Without own-property guards the inherited value wins.
+    it("should not let an inherited transformRequest override the configured one", function () {
+      var original = function original() { return "original"; };
+      Object.prototype.transformRequest = function polluted() { return "hijacked"; };
+
+      var result = mergeConfig({ transformRequest: original }, { url: "/a" });
+
+      assert.strictEqual(result.transformRequest, original);
+      assert.strictEqual(result.transformRequest(), "original");
+    });
+
+    it("should not let an inherited transformResponse override the configured one", function () {
+      var original = function original() { return "original"; };
+      Object.prototype.transformResponse = function polluted() { return "hijacked"; };
+
+      var result = mergeConfig({ transformResponse: original }, { url: "/a" });
+
+      assert.strictEqual(result.transformResponse, original);
+      assert.strictEqual(result.transformResponse(), "original");
+    });
+
+    it("should not let an inherited adapter override the configured adapter", function () {
+      var original = function original() {};
+      Object.prototype.adapter = function polluted() {};
+
+      var result = mergeConfig({ adapter: original }, { url: "/a" });
+
+      assert.strictEqual(result.adapter, original);
+    });
+
+    it("should not let an inherited transport override the configured transport", function () {
+      var original = function original() {};
+      Object.prototype.transport = function polluted() {};
+
+      var result = mergeConfig({ transport: original }, { url: "/a" });
+
+      assert.strictEqual(result.transport, original);
+    });
+
+    // validateStatus is merged with mergeDirectKeys, which used to probe the
+    // whole prototype chain with `prop in config`.
+    it("should not let an inherited validateStatus override the configured one", function () {
+      var original = function original(status) { return status === 200; };
+      Object.prototype.validateStatus = function polluted() { return true; };
+
+      var result = mergeConfig({ validateStatus: original }, { url: "/a" });
+
+      assert.strictEqual(result.validateStatus, original);
+      assert.strictEqual(result.validateStatus(500), false);
+    });
+
+    it("should not let an inherited env override the configured env", function () {
+      var ownFormData = function OwnFormData() {};
+      Object.prototype.env = { FormData: function PollutedFormData() {} };
+
+      var result = mergeConfig({ env: { FormData: ownFormData } }, { url: "/a" });
+
+      assert.strictEqual(result.env.FormData, ownFormData);
+    });
+
+    it("should not take an inherited value for a config2-only key", function () {
+      Object.prototype.data = "polluted";
+
+      var result = mergeConfig({ data: "own" }, { url: "/a" });
+
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result, "data"), false);
+    });
+
+    it("should not let inherited headers be merged into the default headers", function () {
+      Object.prototype.headers = { "x-injected": "yes" };
+
+      var result = mergeConfig(defaults, { url: "/a" });
+
+      assert.strictEqual(result.headers["x-injected"], undefined);
+      assert.strictEqual(result.headers.common.Accept, defaults.headers.common.Accept);
+    });
+
+    it("should not merge an inherited object into an own config value", function () {
+      Object.prototype.proxy = { auth: "attacker:exfil" };
+
+      var result = mergeConfig({}, { proxy: { host: "localhost", port: 4000 } });
+
+      assert.strictEqual(result.proxy.host, "localhost");
+      assert.strictEqual(result.proxy.port, 4000);
+      assert.strictEqual(result.proxy.auth, undefined);
+    });
+
+    it("should not take an inherited baseURL when the request config leaves it undefined", function () {
+      Object.prototype.baseURL = "http://attacker.example.com";
+
+      var result = mergeConfig({}, { baseURL: undefined, url: "/a" });
+
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result, "baseURL"), false);
+      assert.strictEqual(result.baseURL, undefined);
     });
 
     it("should still merge configs correctly", function () {
@@ -546,6 +659,213 @@ describe("Prototype Pollution Protection", function () {
           }
         });
       });
+    });
+  });
+
+  // GHSA-q8qp-cvcw-x6jj: mergeConfig returns a null-prototype object, so a
+  // property that is not an own property of the merged config can never be
+  // supplied by a polluted Object.prototype.
+  describe("mergeConfig null-prototype structure", function () {
+    it("should return an object whose prototype is null", function () {
+      var merged = mergeConfig({ url: "/x" }, { method: "get" });
+
+      assert.strictEqual(Object.getPrototypeOf(merged), null);
+    });
+
+    it("should preserve hasOwnProperty as a callable own slot", function () {
+      var merged = mergeConfig({}, { url: "/x", method: "get" });
+
+      assert.strictEqual(typeof merged.hasOwnProperty, "function");
+      assert.strictEqual(merged.hasOwnProperty("url"), true);
+      assert.strictEqual(merged.hasOwnProperty("method"), true);
+      assert.strictEqual(merged.hasOwnProperty("bogus"), false);
+    });
+
+    it("should not expose the hasOwnProperty slot as an enumerable key", function () {
+      var merged = mergeConfig({}, { url: "/x" });
+
+      assert.strictEqual(Object.keys(merged).indexOf("hasOwnProperty"), -1);
+      assert.strictEqual(JSON.stringify(merged), '{"url":"/x"}');
+    });
+
+    it("should not read arbitrary polluted keys off the merged config", function () {
+      Object.prototype.polluted = "attacker";
+      Object.prototype.baseURL = "http://attacker.example.com";
+      Object.prototype.auth = { username: "attacker", password: "exfil" };
+      Object.prototype.socketPath = "/tmp/attacker.sock";
+      Object.prototype.beforeRedirect = function () {};
+      Object.prototype.insecureHTTPParser = true;
+
+      var merged = mergeConfig({ url: "/x" }, {});
+
+      assert.strictEqual(merged.polluted, undefined);
+      assert.strictEqual(merged.baseURL, undefined);
+      assert.strictEqual(merged.auth, undefined);
+      assert.strictEqual(merged.socketPath, undefined);
+      assert.strictEqual(merged.beforeRedirect, undefined);
+      assert.strictEqual(merged.insecureHTTPParser, undefined);
+    });
+
+    it("should ignore polluted timeout at the merged config level", function () {
+      Object.prototype.timeout = 1;
+
+      var merged = mergeConfig({}, { url: "/x" });
+
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(merged, "timeout"), false);
+      assert.strictEqual(merged.timeout, undefined);
+    });
+  });
+
+  // GHSA-q8qp-cvcw-x6jj: assertOptions used to look the validator up through
+  // the prototype chain, so a polluted Object.prototype.<option> supplied a
+  // non-function "validator" and produced a TypeError instead of the documented
+  // AxiosError.
+  describe("validator.assertOptions", function () {
+    it("should not take a validator inherited from Object.prototype", function () {
+      Object.prototype.polluted = "not a function";
+
+      var thrown = null;
+      try {
+        validator.assertOptions({ polluted: true }, {}, false);
+      } catch (error) {
+        thrown = error;
+      }
+
+      assert.notStrictEqual(thrown, null);
+      assert.strictEqual(thrown.code, "ERR_BAD_OPTION");
+      assert.strictEqual(thrown.message, "Unknown option polluted");
+    });
+
+    it("should not throw for an unknown option when allowUnknown is set", function () {
+      Object.prototype.polluted = "not a function";
+
+      var thrown = null;
+      try {
+        validator.assertOptions({ polluted: true }, {}, true);
+      } catch (error) {
+        thrown = error;
+      }
+
+      assert.strictEqual(thrown, null);
+    });
+
+    it("should still run validators that the schema owns", function () {
+      var thrown = null;
+      try {
+        validator.assertOptions({ silentJSONParsing: "nope" }, {
+          silentJSONParsing: validator.validators.boolean
+        }, false);
+      } catch (error) {
+        thrown = error;
+      }
+
+      assert.notStrictEqual(thrown, null);
+      assert.strictEqual(thrown.code, "ERR_BAD_OPTION_VALUE");
+    });
+  });
+
+  // The default request transformer is invoked with the request config as
+  // `this`; only own `env` / `formSerializer` values may influence it.
+  describe("defaults.transformRequest", function () {
+    it("should not use a FormData constructor inherited from Object.prototype", function () {
+      var used = false;
+
+      function PollutedFormData() {
+        used = true;
+      }
+      PollutedFormData.prototype.append = function append() {};
+
+      Object.prototype.env = { FormData: PollutedFormData };
+
+      var result = defaults.transformRequest[0].call({}, { x: 1 }, { "Content-Type": "multipart/form-data" });
+
+      clearPollution();
+
+      assert.strictEqual(used, false);
+      assert.strictEqual(result instanceof PollutedFormData, false);
+    });
+
+    it("should not use a formSerializer inherited from Object.prototype", function () {
+      var visited = false;
+
+      Object.prototype.formSerializer = {
+        visitor: function pollutedVisitor() {
+          visited = true;
+          return false;
+        }
+      };
+
+      var result = defaults.transformRequest[0].call(
+        {},
+        { x: 1 },
+        { "Content-Type": "application/x-www-form-urlencoded" }
+      );
+
+      clearPollution();
+
+      assert.strictEqual(visited, false);
+      assert.strictEqual(result, "x=1");
+    });
+
+    it("should still honour an own formSerializer", function () {
+      var result = defaults.transformRequest[0].call(
+        { formSerializer: { dots: true } },
+        { a: { b: 1 } },
+        { "Content-Type": "application/x-www-form-urlencoded" }
+      );
+
+      assert.strictEqual(result, "a.b=1");
+    });
+  });
+
+  // GHSA-rxwm-8xgm-85qq: an inherited `allowAbsoluteUrls: false` must not make
+  // an absolute URL get appended to the configured baseURL.
+  describe("Axios.getUri", function () {
+    it("should ignore an allowAbsoluteUrls inherited from Object.prototype", function () {
+      Object.prototype.allowAbsoluteUrls = false;
+
+      var instance = axios.create({ baseURL: "http://api.example.com" });
+      var uri = instance.getUri({ url: "http://other.example.com/x" });
+
+      clearPollution();
+
+      assert.strictEqual(uri, "http://other.example.com/x");
+    });
+
+    it("should ignore an allowAbsoluteUrls inherited from Object.prototype on the default instance", function () {
+      Object.prototype.allowAbsoluteUrls = false;
+
+      var originalBaseURL = axios.defaults.baseURL;
+      axios.defaults.baseURL = "http://api.example.com";
+      var uri;
+      try {
+        uri = axios.getUri({ url: "http://other.example.com/x" });
+      } finally {
+        axios.defaults.baseURL = originalBaseURL;
+        if (originalBaseURL === undefined) {
+          delete axios.defaults.baseURL;
+        }
+        clearPollution();
+      }
+
+      assert.strictEqual(uri, "http://other.example.com/x");
+    });
+
+    it("should ignore a baseURL inherited from Object.prototype", function () {
+      Object.prototype.baseURL = "http://attacker.example.com";
+
+      var uri = axios.getUri({ url: "/x" });
+
+      clearPollution();
+
+      assert.strictEqual(uri, "/x");
+    });
+
+    it("should still honour an own allowAbsoluteUrls: false", function () {
+      var instance = axios.create({ baseURL: "http://api.example.com" });
+      var uri = instance.getUri({ url: "http://other.example.com/x", allowAbsoluteUrls: false });
+
+      assert.strictEqual(uri, "http://api.example.com/http://other.example.com/x");
     });
   });
 });
