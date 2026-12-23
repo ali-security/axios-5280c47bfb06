@@ -37,6 +37,9 @@ describe("Prototype Pollution Protection", function () {
     delete Object.prototype.beforeRedirect;
     delete Object.prototype.insecureHTTPParser;
     delete Object.prototype.timeout;
+    delete Object.prototype.paramsSerializer;
+    delete Object.prototype.serialize;
+    delete Object.prototype.encode;
   }
 
   beforeEach(clearPollution);
@@ -544,6 +547,74 @@ describe("Prototype Pollution Protection", function () {
       }).catch(done);
     });
 
+    // `get`/`delete`/`head`/`options` used to forward `(config || {}).data`,
+    // which resolves through the prototype chain: a polluted
+    // `Object.prototype.data` was attached as the body of every bodyless request.
+    it("should not copy inherited data into bodyless request aliases", function (done) {
+      var seen = {};
+      var promises = [];
+      var thrown = null;
+
+      Object.prototype.data = "polluted";
+
+      try {
+        ["get", "delete", "head", "options"].forEach(function (method) {
+          promises.push(axios[method]("/users", {
+            adapter: function adapter(config) {
+              seen[method] = config.data;
+
+              return Promise.resolve({
+                data: null,
+                status: 200,
+                statusText: "OK",
+                headers: {},
+                config: config,
+              });
+            },
+          }));
+        });
+      } catch (error) {
+        thrown = error;
+      }
+
+      // Without request interceptors the adapter runs inline, so the code under
+      // test has already executed; restore before mocha's own internals run.
+      clearPollution();
+
+      if (thrown) {
+        done(thrown);
+        return;
+      }
+
+      Promise.all(promises).then(function () {
+        assert.deepStrictEqual(Object.keys(seen).sort(), ["delete", "get", "head", "options"]);
+        assert.strictEqual(seen.get, undefined);
+        assert.strictEqual(seen.delete, undefined);
+        assert.strictEqual(seen.head, undefined);
+        assert.strictEqual(seen.options, undefined);
+        done();
+      }).catch(done);
+    });
+
+    it("should still forward an own data value on bodyless request aliases", function (done) {
+      axios.delete("/users", {
+        data: { id: 1 },
+        adapter: function adapter(config) {
+          assert.strictEqual(config.data, JSON.stringify({ id: 1 }));
+
+          return Promise.resolve({
+            data: null,
+            status: 200,
+            statusText: "OK",
+            headers: {},
+            config: config,
+          });
+        },
+      }).then(function () {
+        done();
+      }).catch(done);
+    });
+
     it("should define AxiosError descriptors without inherited getter or setter keys", function () {
       var axiosErrorPath = require.resolve("../../../lib/core/AxiosError");
       var cached = require.cache[axiosErrorPath];
@@ -859,6 +930,24 @@ describe("Prototype Pollution Protection", function () {
       clearPollution();
 
       assert.strictEqual(uri, "/x");
+    });
+
+    it("should ignore paramsSerializer options inherited from Object.prototype", function () {
+      Object.prototype.serialize = function pollutedSerialize() {
+        return "polluted=1";
+      };
+      Object.prototype.encode = function pollutedEncode() {
+        return "polluted";
+      };
+
+      var uri;
+      try {
+        uri = axios.getUri({ url: "/demo", params: { safe: "1" }, paramsSerializer: {} });
+      } finally {
+        clearPollution();
+      }
+
+      assert.strictEqual(uri, "/demo?safe=1");
     });
 
     it("should still honour an own allowAbsoluteUrls: false", function () {

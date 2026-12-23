@@ -5,6 +5,11 @@ describe('Prototype Pollution Protection (xhr adapter)', function () {
     delete Object.prototype.auth;
     delete Object.prototype.baseURL;
     delete Object.prototype.allowAbsoluteUrls;
+    delete Object.prototype.username;
+    delete Object.prototype.password;
+    delete Object.prototype.paramsSerializer;
+    delete Object.prototype.serialize;
+    delete Object.prototype.encode;
   }
 
   // An interceptor that hands the adapter a plain object (as `{...config}` or
@@ -86,6 +91,84 @@ describe('Prototype Pollution Protection (xhr adapter)', function () {
         expect(request.requestHeaders['Authorization']).toEqual('Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==');
         done();
       }, done.fail);
+    });
+
+    // GHSA-7q8q-rj6j-mhjq: an `auth` object lacking own `username` / `password`
+    // must not pick them up from a polluted Object.prototype.
+    it('should not use basic auth credentials inherited from Object.prototype', function (done) {
+      Object.prototype.username = 'polluted-user';
+      Object.prototype.password = 'polluted-pass';
+
+      var instance = axios.create();
+
+      instance.interceptors.request.use(function (config) {
+        var clone = Object.assign({}, config);
+        clone.auth = {};
+        return clone;
+      });
+
+      instance.get('/foo');
+
+      getAjaxRequest().then(function (request) {
+        clearPollution();
+        expect(request.requestHeaders['Authorization']).toEqual('Basic Og==');
+        done();
+      }, function (err) {
+        clearPollution();
+        done.fail(err);
+      });
+    });
+
+    it('should not use a paramsSerializer inherited from Object.prototype', function (done) {
+      var serializerCalled = false;
+
+      Object.prototype.paramsSerializer = function pollutedSerializer() {
+        serializerCalled = true;
+        return 'polluted=1';
+      };
+
+      createPlainConfigInstance().get('/foo', {params: {safe: '1'}});
+
+      getAjaxRequest().then(function (request) {
+        clearPollution();
+        expect(serializerCalled).toBe(false);
+        expect(request.url).toEqual('/foo?safe=1');
+        done();
+      }, function (err) {
+        clearPollution();
+        done.fail(err);
+      });
+    });
+
+    // GHSA-7q8q-rj6j-mhjq: a placeholder `paramsSerializer` object lacking own
+    // `serialize` / `encode` must not pick them up from a polluted prototype.
+    it('should not use serialize or encode inherited by a placeholder paramsSerializer', function (done) {
+      var serializerCalled = false;
+
+      Object.prototype.serialize = function pollutedSerialize() {
+        serializerCalled = true;
+        return 'polluted=1';
+      };
+
+      var instance = axios.create();
+
+      instance.interceptors.request.use(function (config) {
+        var clone = Object.assign({}, config);
+        clone.paramsSerializer = {};
+        return clone;
+      });
+
+      instance.get('/foo', {params: {safe: '1'}});
+
+      getAjaxRequest().then(function (request) {
+        clearPollution();
+        expect(serializerCalled).toBe(false);
+        expect(request.url).toEqual('/foo?safe=1');
+        done();
+      }, function (err) {
+        clearPollution();
+        done.fail(err);
+      });
     });
 
     it('should not prefix the request url with a baseURL inherited from Object.prototype', function (done) {
