@@ -143,4 +143,75 @@ describe('xsrf', function() {
       });
     });
   });
+
+  // GHSA-xx6v-rp6x-q39c: non-boolean truthy withXSRFToken must not short-circuit
+  // the same-origin check and leak the XSRF token cross-origin.
+  describe('GHSA-xx6v-rp6x-q39c non-boolean withXSRFToken', function() {
+    afterEach(function() {
+      delete Object.prototype.withXSRFToken;
+    });
+
+    var leakCases = [
+      ['number 1', 1],
+      ['string "false"', 'false'],
+      ['empty object', {}],
+      ['empty array', []]
+    ];
+
+    leakCases.forEach(function(leakCase) {
+      it('should not send xsrf header cross-origin when withXSRFToken = ' + leakCase[0], function(done) {
+        document.cookie = axios.defaults.xsrfCookieName + '=12345';
+
+        axios('http://example.com/', {
+          withXSRFToken: leakCase[1]
+        });
+
+        getAjaxRequest().then(function(request) {
+          expect(request.requestHeaders[axios.defaults.xsrfHeaderName]).toEqual(undefined);
+          done();
+        });
+      });
+    });
+
+    it('should not send xsrf header cross-origin when Object.prototype.withXSRFToken is polluted', function(done) {
+      document.cookie = axios.defaults.xsrfCookieName + '=12345';
+
+      Object.prototype.withXSRFToken = 1;
+      axios('http://example.com/');
+
+      getAjaxRequest().then(function(request) {
+        delete Object.prototype.withXSRFToken;
+        expect(request.requestHeaders[axios.defaults.xsrfHeaderName]).toEqual(undefined);
+        done();
+      });
+    });
+
+    it('should still send xsrf header cross-origin when withXSRFToken === true (strict)', function(done) {
+      var token = '12345';
+
+      document.cookie = axios.defaults.xsrfCookieName + '=' + token;
+
+      axios('http://example.com/', {
+        withXSRFToken: true
+      });
+
+      getAjaxRequest().then(function(request) {
+        expect(request.requestHeaders[axios.defaults.xsrfHeaderName]).toEqual(token);
+        done();
+      });
+    });
+
+    it('should still send xsrf header same-origin when withXSRFToken is undefined', function(done) {
+      var token = '12345';
+
+      document.cookie = axios.defaults.xsrfCookieName + '=' + token;
+
+      axios('/foo');
+
+      getAjaxRequest().then(function(request) {
+        expect(request.requestHeaders[axios.defaults.xsrfHeaderName]).toEqual(token);
+        done();
+      });
+    });
+  });
 });
